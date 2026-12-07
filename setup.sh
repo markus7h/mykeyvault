@@ -39,6 +39,7 @@ if ! ssh "$DEPLOY_HOST" "test -f $REMOTE_COMPOSE_DIR/.env"; then
     TOKEN=$(openssl rand -base64 32)
     ssh "$DEPLOY_HOST" "cat > $REMOTE_COMPOSE_DIR/.env << 'EOF'
 VAULT_API_TOKEN=$TOKEN
+VAULT_VERIFY_URL=http://airem:3456/api/token/verify
 BW_CLIENTID=
 BW_CLIENTSECRET=
 BW_PASSWORD=
@@ -52,6 +53,12 @@ chmod 600 $REMOTE_COMPOSE_DIR/.env"
     echo "  ssh $DEPLOY_HOST \"grep '^VAULT_API_TOKEN=' $REMOTE_COMPOSE_DIR/.env\""
 else
     echo "✓ .env bereits vorhanden"
+fi
+
+# VAULT_VERIFY_URL nachziehen: fehlt sie, bleibt der Personenzugang aus — ohne Fehler.
+if ! ssh "$DEPLOY_HOST" "grep -q '^VAULT_VERIFY_URL=' $REMOTE_COMPOSE_DIR/.env"; then
+    ssh "$DEPLOY_HOST" "printf 'VAULT_VERIFY_URL=http://airem:3456/api/token/verify\\n' >> $REMOTE_COMPOSE_DIR/.env"
+    echo "✓ VAULT_VERIFY_URL in .env ergaenzt (ai-rem-Verifier, in .env anpassbar)"
 fi
 
 # Container starten / aktualisieren

@@ -1,6 +1,8 @@
 import os
 import time
 import hmac
+import hashlib
+import logging
 import threading
 import subprocess
 import json
@@ -17,10 +19,31 @@ from pydantic import BaseModel
 # Das ist die Single Source of Truth des Releases; ein Tag ohne VERSION-Bump ist ein
 # Fehler (kein No-op-Release). Unabhängig davon hat die MCP-Komponente unter mcp/ ihre
 # eigene, separate npm-Version.
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 VAULT_URL = os.environ.get("VAULT_URL", "http://mykeyvault:80")
 VAULT_API_TOKEN = os.environ.get("VAULT_API_TOKEN", "")
+
+# Zugang je Person: ai-rem kennt seine Geraetetokens (Hash auf dem Server, sperrbar per
+# memory_token_revoke). Statt einen zweiten geteilten Token zu pflegen, fragt vault-api
+# dort nach. Leer laesst das Verhalten beim alten: nur VAULT_API_TOKEN.
+VAULT_VERIFY_URL = os.environ.get("VAULT_VERIFY_URL", "")
+# Ein Treffer gilt 60 s — laenger als die meisten Sessions zwischen zwei Aufrufen,
+# kuerzer als ein Sperr-Wunsch warten muss. Abgelehnte Tokens 10 s, damit ein frisch
+# gekoppeltes Geraet nicht minutenlang 401 laeuft.
+VERIFY_OK_TTL_S = 60
+VERIFY_DENY_TTL_S = 10
+
+log = logging.getLogger("vault-api")
+# Der Root-Logger steht auf WARNING — ohne eigenen Level und Handler bliebe der
+# Access-Log komplett stumm. Eigener Handler auf stderr, keine Propagation:
+# `docker logs` sammelt ihn, doppelte Ausgaben bei fremden Root-Handlern nicht.
+log.setLevel(os.environ.get("VAULT_LOG_LEVEL", "INFO"))
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s vault-api: %(message)s"))
+    log.addHandler(_handler)
+    log.propagate = False
 BW_CLIENTID = os.environ.get("BW_CLIENTID", "")
 BW_CLIENTSECRET = os.environ.get("BW_CLIENTSECRET", "")
 BW_PASSWORD = os.environ.get("BW_PASSWORD", "")
@@ -38,9 +61,53 @@ _unlock_lock = threading.Lock()
 security = HTTPBearer()
 
 
-def verify_token(creds: HTTPAuthorizationCredentials = Security(security)) -> None:
-    if not VAULT_API_TOKEN or not hmac.compare_digest(creds.credentials, VAULT_API_TOKEN):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+_verify_cache: dict[str, tuple[str, float]] = {}
+_verify_lock = threading.Lock()
+
+
+def _verify_via_ai_rem(token: str) -> str:
+    """Person-Token durch ai-rem pruefen lassen; '' wenn dort unbekannt.
+
+    Der Token geht nur im Header der Verifier-Route und der Cache schluesselt ihn
+    gehasht — ein Dump der Prozessdaten zeigt keinen verwertbaren Token."""
+    key = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    with _verify_lock:
+        hit = _verify_cache.get(key)
+        if hit and hit[1] > now:
+            return hit[0]
+    user = ""
+    try:
+        req = urllib.request.Request(
+            VAULT_VERIFY_URL, headers={"Authorization": f"Bearer {token}"}, method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            user = json.loads(resp.read()).get("user", "") or ""
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            log.warning("verifier antwortete %s", e.code)
+    except Exception as e:
+        # Verifier nicht erreichbar: ablehnen, nicht durchlassen.
+        log.warning("verifier nicht erreichbar (%s)", type(e).__name__)
+    with _verify_lock:
+        _verify_cache[key] = (user, now + (VERIFY_OK_TTL_S if user else VERIFY_DENY_TTL_S))
+    return user
+
+
+def verify_token(creds: HTTPAuthorizationCredentials = Security(security)) -> str:
+    """Wer ruft auf — fuer das Access-Log. '' gibt es nie, abgelehnte enden mit 401."""
+    token = creds.credentials
+    if VAULT_API_TOKEN and hmac.compare_digest(token, VAULT_API_TOKEN):
+        return "service"
+    if VAULT_VERIFY_URL and token:
+        user = _verify_via_ai_rem(token)
+        if user:
+            return user
+    raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _access(user: str, action: str, item: str = "") -> None:
+    """Access-Log: wer hat wann was getan — bewusst ohne jeden Geheimnis-Wert."""
+    log.info("access user=%s %s%s", user, action, f" item={item}" if item else "")
 
 
 def _tls_reject() -> str:
@@ -213,8 +280,16 @@ def health():
     return {"status": "ok", "version": VERSION}
 
 
-@app.get("/items", dependencies=[Depends(verify_token)])
-def list_items():
+@app.get("/whoami")
+def whoami(user: str = Depends(verify_token)):
+    """Nur die Identitaet — damit der MCP-Proxy einen Anrufer abweisen kann, ohne
+    dessen Token selbst zu kennen. Kein Access-Log: der MCP prueft jeden Request."""
+    return {"user": user}
+
+
+@app.get("/items")
+def list_items(user: str = Depends(verify_token)):
+    _access(user, "list")
     try:
         # `bw serve` liest aus seinem lokalen Cache; ausserhalb der API (z.B. im
         # Web-Vault) angelegte Eintraege fehlen sonst, bis irgendein Write synct.
@@ -230,8 +305,9 @@ def list_items():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/secret/{item_name}", dependencies=[Depends(verify_token)])
-def get_secret(item_name: str):
+@app.get("/secret/{item_name}")
+def get_secret(item_name: st, user: str = Depends(verify_token)):
+    _access(user, "read", item_name)
     try:
         # SSH-Keys (type 5) haben kein password-Feld; der private Key liegt in
         # sshKey.privateKey. Fuer alle anderen Typen aus login.password.
@@ -245,8 +321,9 @@ def get_secret(item_name: str):
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.get("/ssh-key/{item_name}", dependencies=[Depends(verify_token)])
-def get_ssh_key(item_name: str):
+@app.get("/ssh-key/{item_name}")
+def get_ssh_key(item_name: st, user: str = Depends(verify_token)):
+    _access(user, "read-key", item_name)
     try:
         item = _get_object(item_name)
         sk = item.get("sshKey", {})
@@ -259,8 +336,9 @@ def get_ssh_key(item_name: str):
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.get("/item/{item_name}", dependencies=[Depends(verify_token)])
-def get_item(item_name: str):
+@app.get("/item/{item_name}")
+def get_item(item_name: st, user: str = Depends(verify_token)):
+    _access(user, "meta", item_name)
     try:
         item = _get_object(item_name)
         return {
@@ -279,8 +357,9 @@ class CreateItem(BaseModel):
     url: str | None = None
 
 
-@app.post("/items", dependencies=[Depends(verify_token)], status_code=201)
-def create_item(body: CreateItem):
+@app.post("/items", status_code=201)
+def create_item(body: CreateIte, user: str = Depends(verify_token)):
+    _access(user, "create", body.name)
     try:
         payload = {
             "type": 1,
@@ -308,8 +387,9 @@ class CreateSshKey(BaseModel):
     notes: str | None = None
 
 
-@app.post("/ssh-keys", dependencies=[Depends(verify_token)], status_code=201)
-def create_ssh_key(body: CreateSshKey):
+@app.post("/ssh-keys", status_code=201)
+def create_ssh_key(body: CreateSshKe, user: str = Depends(verify_token)):
+    _access(user, "create-key", body.name)
     try:
         payload = {
             "type": 5,
@@ -335,8 +415,9 @@ class UpdateItem(BaseModel):
     notes: str | None = None
 
 
-@app.put("/items/{item_name}", dependencies=[Depends(verify_token)])
-def update_item(item_name: str, body: UpdateItem):
+@app.put("/items/{item_name}")
+def update_item(item_name: str, body: UpdateIte, user: str = Depends(verify_token)):
+    _access(user, "update", item_name)
     try:
         item = _get_object(item_name)
         if body.password is not None:
@@ -352,8 +433,9 @@ def update_item(item_name: str, body: UpdateItem):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/items/{item_name}", dependencies=[Depends(verify_token)])
-def delete_item(item_name: str):
+@app.delete("/items/{item_name}")
+def delete_item(item_name: st, user: str = Depends(verify_token)):
+    _access(user, "delete", item_name)
     try:
         item = _get_object(item_name)
         _api("DELETE", f"/object/item/{item['id']}")

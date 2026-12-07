@@ -41,33 +41,148 @@ def test_tls_reject_other_value_stays_secure():
 
 
 # ── #2 Token: konstant-zeitlicher Vergleich, fail-closed ────────────────────
-def _verify(token_env, presented):
+def _verify(token_env, presented, verify_url=""):
+    """(status_code, user): status_code None heisst durchgelassen."""
     import fastapi
     from fastapi.security import HTTPAuthorizationCredentials
 
     orig = main.VAULT_API_TOKEN
+    orig_url = main.VAULT_VERIFY_URL
     main.VAULT_API_TOKEN = token_env
+    main.VAULT_VERIFY_URL = verify_url
     creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=presented)
     try:
-        main.verify_token(creds)
-        return None
+        return None, main.verify_token(creds)
     except fastapi.HTTPException as e:
-        return e.status_code
+        return e.status_code, ""
     finally:
         main.VAULT_API_TOKEN = orig
+        main.VAULT_VERIFY_URL = orig_url
 
 
 def test_verify_token_correct_passes():
-    assert _verify("s3cret", "s3cret") is None
+    assert _verify("s3cret", "s3cret") == (None, "service")
 
 
 def test_verify_token_wrong_rejected():
-    assert _verify("s3cret", "wrong") == 401
+    assert _verify("s3cret", "wrong")[0] == 401
 
 
 def test_verify_token_empty_config_fail_closed():
     # Kein Token konfiguriert -> niemand kommt rein, auch nicht mit "".
-    assert _verify("", "") == 401
+    assert _verify("", "")[0] == 401
+
+
+# ── Personenzugang: Verifier-Kette gegen ai-rem (#23 Frage 2) ────────────────
+def _stub_verifier(payload=None, status=200, exc=None):
+    """urllib.request.urlopen ersetzt; liefert (aufrufe, originals)."""
+    import json
+    import urllib.error
+
+    calls = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(payload or {}).encode()
+
+    def _urlopen(req, timeout=None):
+        calls.append(req)
+        if exc:
+            raise exc
+        if status != 200:
+            raise urllib.error.HTTPError(req.full_url, status, "x", None, None)
+        return _Resp()
+
+    # main.urllib ist dasselbe Modul wie urllib.request — der Stub wirkt also auf dem
+    # echten Importpfad von _verify_via_ai_rem und muss zwingend zurueckgesetzt werden.
+    return calls, main.urllib.request.urlopen, _urlopen
+
+
+def _verify_person(presented, **stub):
+    main._verify_cache.clear()
+    calls, orig, stub_fn = _stub_verifier(**stub)
+    main.urllib.request.urlopen = stub_fn
+    try:
+        code, user = _verify("", presented, verify_url="http://airem:3456/api/token/verify")
+    finally:
+        main.urllib.request.urlopen = orig
+        main._verify_cache.clear()
+    return code, user, calls
+
+
+def test_person_token_von_ai_rem_akzeptiert():
+    code, user, calls = _verify_person("geraetetoken", payload={"user": "anna"})
+    assert code is None and user == "anna"
+    assert len(calls) == 1
+
+
+def test_person_token_trifft_den_verifier_nur_einmal():
+    main._verify_cache.clear()
+    calls, orig, stub_fn = _stub_verifier(payload={"user": "anna"})
+    main.urllib.request.urlopen = stub_fn
+    try:
+        _verify("", "tok", verify_url="http://airem/api/token/verify")
+        _verify("", "tok", verify_url="http://airem/api/token/verify")
+    finally:
+        main.urllib.request.urlopen = orig
+        main._verify_cache.clear()
+    assert len(calls) == 1, "zweiter Aufruf muss aus dem Cache kommen"
+
+
+def test_unbekanntes_person_token_abgewiesen():
+    code, user, _calls = _verify_person("fremd", status=401)
+    assert code == 401 and user == ""
+
+
+def test_verifier_erreichbarkeit_ist_pflicht():
+    import urllib.error
+
+    exc = urllib.error.URLError("connection refused")
+    code, _user, _calls = _verify_person("geraetetoken", exc=exc)
+    assert code == 401, "Verifier down darf nicht heissen: alle rein"
+
+
+def test_service_token_laeuft_nicht_zum_verifier():
+    main._verify_cache.clear()
+    calls, orig, stub_fn = _stub_verifier(payload={"user": "anna"})
+    main.urllib.request.urlopen = stub_fn
+    try:
+        assert _verify("s3cret", "s3cret", verify_url="http://airem/api/token/verify") == (None, "service")
+    finally:
+        main.urllib.request.urlopen = orig
+    assert calls == [], "der statische Token wird lokal verglichen"
+
+
+def test_verifier_ohne_url_unchanged():
+    # VAULT_VERIFY_URL leer -> genau das alte Verhalten, kein HTTP.
+    assert _verify("", "wasweissich")[0] == 401
+
+
+# ── Access-Log: Nutzer und Item, nie ein Geheimnis-Wert ─────────────────────
+def test_access_log_zeigt_nur_nutzer_aktion_item():
+    import logging
+
+    seen = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    log = main.logging.getLogger("vault-api")
+    h = _H()
+    log.addHandler(h)
+    try:
+        main._access("anna", "read", "github-token")
+        main._access("service", "list")
+    finally:
+        log.removeHandler(h)
+    assert seen == ["access user=anna read item=github-token", "access user=service list"]
 
 
 # ── #5 Sync: Default an, abschaltbar via VAULT_SYNC_AFTER_WRITE=0 ────────────

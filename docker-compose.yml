@@ -40,11 +40,16 @@ services:
       - VAULT_URL=https://mykeyvault.lan
       - NODE_EXTRA_CA_CERTS=/certs/caddy-root.crt
       - VAULT_API_TOKEN=${VAULT_API_TOKEN:-}
+      # Zugang je Person: unbekannte Bearer laufen zur Verifier-Route von ai-rem
+      # (dort Geratetoken als Hash, sperrbar per memory_token_revoke). Leer laesst
+      # das alte Verhalten: ausschliesslich VAULT_API_TOKEN.
+      - VAULT_VERIFY_URL=${VAULT_VERIFY_URL:-}
       - BW_CLIENTID=${BW_CLIENTID:-}
       - BW_CLIENTSECRET=${BW_CLIENTSECRET:-}
       - BW_PASSWORD=${BW_PASSWORD:-}
     extra_hosts:
       - "mykeyvault.lan:host-gateway"
+      - "airem:host-gateway"
     depends_on:
       mykeyvault:
         condition: service_healthy
