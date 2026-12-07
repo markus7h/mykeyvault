@@ -78,7 +78,7 @@ Das Script:
 
 1. legt das Compose- und Daten-Verzeichnis (`$REMOTE_COMPOSE_DIR`, `$REMOTE_DATA_DIR`) auf dem Zielhost an,
 2. kopiert `docker-compose.yml` sowie die vault-api-Quelle (`main.py`, `Dockerfile`, `requirements.txt`) per scp ins Compose-Verzeichnis,
-3. erzeugt — falls noch nicht vorhanden — eine `.env` (`chmod 600`) mit frisch generiertem `VAULT_API_TOKEN` und leeren `BW_*`-Platzhaltern und gibt den Token einmalig aus,
+3. erzeugt — falls noch nicht vorhanden — eine `.env` (`chmod 600`) mit frisch generiertem `VAULT_API_TOKEN`, dem ai-rem-Verifier (`VAULT_VERIFY_URL`) und leeren `BW_*`-Platzhaltern; eine bestehende `.env` wird nur um eine fehlende `VAULT_VERIFY_URL` ergänzt. Den Token gibt es einmalig aus,
 4. baut und startet beide Container via `docker compose up -d --build`.
 
 **Wichtig**:
@@ -126,7 +126,9 @@ export BW_SESSION=$(bw unlock --raw)
 
 ## vault-api (REST)
 
-FastAPI-Wrapper um die `bw`-CLI, lauscht auf `http://<your-server>:8223`. Jeder Aufruf außer `/health` braucht den Header `Authorization: Bearer $VAULT_API_TOKEN`. Login/Unlock passieren intern via `BW_CLIENTID/SECRET` + `BW_PASSWORD`; die Session wird im Prozess gehalten.
+FastAPI-Wrapper um die `bw`-CLI, lauscht auf `http://<your-server>:8223`. Jeder Aufruf außer `/health` braucht einen Header `Authorization: Bearer …` — entweder der geteilte `VAULT_API_TOKEN` (Service/Admin) **oder** ein ai-rem-Gerätetoken.
+
+**Zugang je Person (`VAULT_VERIFY_URL`):** Ist die Verifier-Route gesetzt (z. B. `http://airem:3456/api/token/verify`), fragt vault-api jeden unbekannten Bearer dort an; ai-rem kennt seine Gerätetoken als Hash und sperrt sie mit `memory_token_revoke`. Ein Person-Token gilt 60 s im Cache, eine Ablehnung 10 s — eine Sperrung wirkt also binnen einer Minute. Ohne `VAULT_VERIFY_URL` bleibt es beim alten Verhalten (nur `VAULT_API_TOKEN`). Erreichbarer Verifier ist Pflicht: ist er nicht erreichbar, wird abgelehnt, nicht durchgelassen. **Zugang heißt Inhalt:** wer reinkommt, sieht den gesamten Vault — eine Item-Auswahl pro Person gibt es bewusst nicht. Login/Unlock passieren intern via `BW_CLIENTID/SECRET` + `BW_PASSWORD`; die Session wird im Prozess gehalten.
 
 > **`bw`-CLI ist auf `2026.6.0` gepinnt** (`vault-api/Dockerfile`). Ab `2026.7.0`
 > stirbt die CLI beim Vault-Sync an **SSH-Key-Items** — also genau an dem Typ, den
@@ -139,6 +141,7 @@ FastAPI-Wrapper um die `bw`-CLI, lauscht auf `http://<your-server>:8223`. Jeder 
 | Methode & Pfad | Zweck |
 |---|---|
 | `GET /health` | Liveness (ohne Token) |
+| `GET /whoami` | nur der Nutzername des Bearer — für den MCP-Proxy, der seine Anrufer abweisen will, ohne deren Token zu kennen |
 | `GET /items` | alle Einträge (Name + Username; **kein** Secret); synct vorher den Cache, damit extern angelegte Einträge erscheinen |
 | `GET /item/{name}` | Name + Username eines Eintrags |
 | `GET /secret/{name}` | Passwort/Secret byte-genau; bei SSH-Keys (Typ 5) der `privateKey` |
@@ -179,7 +182,7 @@ Der `mcp`-Server (`mcp/dist/index.js`, stdio) macht die vault-api für Claude nu
 Der MCP-Server läuft in zwei Modi (per `MCP_TRANSPORT`, Default `stdio`):
 
 - **`stdio`** (lokal): voller Funktionsumfang inkl. der lokal ausführenden Tools `vault_write_secret`, `vault_run_with_secret`, `vault_run_with_secret_file` (brauchen das Dateisystem des aufrufenden Rechners).
-- **`http`** (zentraler Container, StreamableHTTP unter `/mcp`): macht die vault-Tools auf **jedem** Client verfügbar — **ohne** dass der MCP-Code lokal/per Mount vorliegen muss. Es werden nur die reinen vault-api-Tools registriert (`vault_list_items`, `vault_create_item`, `vault_create_ssh_key`, `vault_get_ssh_public_key`); die lokal ausführenden Tools entfallen, da der Server sonst sein **eigenes** Dateisystem sähe. Bearer-Auth via `MCP_AUTH_TOKEN` (fail-closed), `/health` ohne Token.
+- **`http`** (zentraler Container, StreamableHTTP unter `/mcp`): macht die vault-Tools auf **jedem** Client verfügbar — **ohne** dass der MCP-Code lokal/per Mount vorliegen muss. Es werden nur die reinen vault-api-Tools registriert (`vault_list_items`, `vault_create_item`, `vault_create_ssh_key`, `vault_get_ssh_public_key`); die lokal ausführenden Tools entfallen, da der Server sonst sein **eigenes** Dateisystem sähe. Bearer-Auth **fail-closed**: der Bearer des Aufrufers wird an vault-api **durchgereicht** (Personen-Tokens landen also beim Verifier), `MCP_AUTH_TOKEN` bleibt als schneller Service-Token-Pfad erhalten. Ist vault-api nicht erreichbar, ist zu. `/health` ohne Token.
 
 Env (http): `MCP_TRANSPORT=http`, `PORT` (Default `3458`), `HOST`, `VAULT_API_URL`, `VAULT_API_TOKEN`, `MCP_AUTH_TOKEN`. Hinter Caddy (`tls internal`) als eigene Domain (z. B. `https://keyvault-mcp.lan/mcp`) erreichbar; Client-Registrierung als `{"type":"http","url":…,"headers":{"Authorization":"Bearer …"}}`.
 
@@ -189,7 +192,8 @@ Env (http): `MCP_TRANSPORT=http`, `PORT` (Default `3458`), `HOST`, `VAULT_API_UR
 
 ## Secrets
 
-- `VAULT_API_TOKEN` und die `BW_*`-Credentials leben ausschließlich in der `.env` im Compose-Verzeichnis (`chmod 600`, nicht im Repo).
+- `VAULT_API_TOKEN` und die `BW_*`-Credentials leben ausschließlich in der `.env` im Compose-Verzeichnis (`chmod 600`, nicht im Repo). Fehlt `VAULT_VERIFY_URL` in einer bestehenden `.env`, ergänzt `setup.sh` den ai-rem-Standardwert.
+- **Access-Log:** jeder Lese-, Schreib- und Löschzugriff geht als `access user=… <aktion> item=…` aufs Log — **niemals** ein Secret-Wert. `VAULT_LOG_LEVEL` (Default `INFO`) regelt den Logger; ohne eigenen Handler wäre er bei WARNING stumm.
 - `VAULTWARDEN_ADMIN_TOKEN` (Admin-Panel) wird separat gesetzt; bei Rotation manuell ersetzen und `docker compose up -d` neu fahren.
 - Anwendungs-Secrets (API-Tokens, SSH-Keys, PINs) liegen *im* Vault, nicht in `.env`.
 

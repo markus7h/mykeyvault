@@ -5,6 +5,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { spawnSync } from "child_process";
 import { createHash, timingSafeEqual } from "crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import express from "express";
 import * as fs from "fs";
 import * as os from "os";
@@ -29,11 +30,21 @@ const HOST = process.env.HOST ?? "0.0.0.0";
 // ai-rem-api-token), den jeder Client ohnehin in ~/.claude.json trägt.
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN ?? "";
 
+// Im http-Modus ruft jede Person mit IHREM Token auf (ai-rem-Geraetetoken). Der
+// Bearer des laufenden Requests wandert durch AsyncLocalStorage bis in api(), damit
+// vault-api den Nutzer sieht und zuordnen kann. Im stdio-Modus gibt es keinen
+// Request — dort bleibt der Token aus der Umgebung.
+const callerAuth = new AsyncLocalStorage<string>();
+
+function bearerForVault(): string {
+  return callerAuth.getStore() ?? (TOKEN ? `Bearer ${TOKEN}` : "");
+}
+
 async function api<T>(apiPath: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${apiPath}`, {
     ...opts,
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
+      Authorization: bearerForVault(),
       "Content-Type": "application/json",
       ...(opts?.headers ?? {}),
     },
@@ -275,12 +286,32 @@ function buildServer(): McpServer {
 
 // ---------------------------------------------------------------------------
 
-function bearerOk(header: string | undefined): boolean {
-  if (!AUTH_TOKEN) return false;
-  const got = (header ?? "").replace(/^Bearer\s+/i, "");
-  const a = Buffer.from(got);
-  const b = Buffer.from(AUTH_TOKEN);
-  return a.length === b.length && timingSafeEqual(a, b);
+// Treffer 60 s, Ablehnung 10 s gecacht — so prüft der Proxy jeden Anrufer, ohne pro
+// Request zwei HTTP-Calls zu machen, und eine Sperrung in ai-rem wirkt binnen Sekunden.
+const VERIFY_OK_MS = 60_000;
+const VERIFY_DENY_MS = 10_000;
+const verifyCache = new Map<string, { ok: boolean; until: number }>();
+
+async function bearerOk(header: string | undefined): Promise<boolean> {
+  const token = (header ?? "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) return false;
+  if (AUTH_TOKEN) {
+    const a = Buffer.from(token);
+    const b = Buffer.from(AUTH_TOKEN);
+    if (a.length === b.length && timingSafeEqual(a, b)) return true;
+  }
+  // Kein eigener Token-Vergleich für Personen: vault-api fragt bei ai-rem nach.
+  const key = createHash("sha256").update(token).digest("hex");
+  const hit = verifyCache.get(key);
+  if (hit && hit.until > Date.now()) return hit.ok;
+  let ok = false;
+  try {
+    ok = (await fetch(`${BASE}/whoami`, { headers: { Authorization: `Bearer ${token}` } })).ok;
+  } catch {
+    ok = false; // vault-api nicht erreichbar: ablehnen, nicht durchlassen
+  }
+  verifyCache.set(key, { ok, until: Date.now() + (ok ? VERIFY_OK_MS : VERIFY_DENY_MS) });
+  return ok;
 }
 
 async function main() {
@@ -292,8 +323,11 @@ async function main() {
   }
 
   if (!AUTH_TOKEN) {
-    process.stderr.write("[mykeyvault-mcp] MCP_AUTH_TOKEN nicht gesetzt — fail-closed, Abbruch.\n");
-    process.exit(1);
+    // Kein geteilter Token mehr Noetwendiges: Personen kommen mit ihrem ai-rem-Token,
+    // den vault-api prueft. Fehlt beides, bleibt jeder Request 401.
+    process.stderr.write(
+      "[mykeyvault-mcp] MCP_AUTH_TOKEN leer — nur ai-rem-Personentoken (via vault-api) kommen durch\n",
+    );
   }
 
   const app = express();
@@ -305,12 +339,12 @@ async function main() {
   app.get("/health", (_req, res) => res.status(200).send("ok"));
 
   app.post("/mcp", async (req, res) => {
-    if (!bearerOk(req.headers.authorization)) {
+    if (!(await bearerOk(req.headers.authorization))) {
       res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "unauthorized" }, id: null });
       return;
     }
     try {
-      await mcp(req, res, req.body);
+      await callerAuth.run(req.headers.authorization ?? "", () => mcp(req, res, req.body));
     } catch (err) {
       process.stderr.write(`[mykeyvault-mcp] error: ${String(err)}\n`);
       if (!res.headersSent) {
