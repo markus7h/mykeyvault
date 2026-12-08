@@ -1,10 +1,19 @@
 services:
   mykeyvault:
-    image: vaultwarden/server:latest
+    # Gepinnt auf Version und Digest: :latest hat am 2026-12-08 bereits auf einen
+    # neueren Build gezeigt als der laufende (1.37.5, Bild vom 2026-11-01). Upgrades
+    # sind damit ein bewusster Eingriff in genau diese zwei Felder, nicht ein
+    # Nebenprodukt des naechsten `compose up`.
+    image: vaultwarden/server:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
     container_name: mykeyvault
     restart: unless-stopped
     ports:
-      - "8222:80"
+      # Bind-Adressen statt 0.0.0.0: die ULA, von der mykeyvault.lan aufloest, und die
+      # IPv4-LAN-Adresse des Hosts. Caddy bleibt aussen vor, der proxyt die festen
+      # Container-Adressen im mykeyvault-net an. Andere Deployments: beide Adressen
+      # anpassen (oder auf 127.0.0.1 stellen, wenn nur der Reverse-Proxy zugreift).
+      - "[fd00:23:9:68::15]:8222:80"
+      - "192.168.2.15:8222:80"
     volumes:
       - /var/local/mydocker/mykeyvault/data:/data
     environment:
@@ -33,7 +42,9 @@ services:
     container_name: vault-api
     restart: unless-stopped
     ports:
-      - "8223:8000"
+      # Adressen wie beim mykeyvault-Container, Begruendung dort.
+      - "[fd00:23:9:68::15]:8223:8000"
+      - "192.168.2.15:8223:8000"
     volumes:
       - /var/local/mydocker/compose-files/caddy/caddy-root.crt:/certs/caddy-root.crt:ro
     environment:
@@ -67,7 +78,9 @@ services:
     container_name: mykeyvault-mcp
     restart: unless-stopped
     ports:
-      - "3458:3458"
+      # Adressen wie beim mykeyvault-Container, Begruendung dort.
+      - "[fd00:23:9:68::15]:3458:3458"
+      - "192.168.2.15:3458:3458"
     environment:
       - MCP_TRANSPORT=http
       # Node bindet mit :: dual-stack (kein IPV6_V6ONLY).
