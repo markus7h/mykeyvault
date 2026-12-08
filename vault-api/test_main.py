@@ -318,6 +318,7 @@ def _capture_api():
 
 
 def test_create_item_payload_with_url():
+    _reload_clean_env()  # vorheriger Test setzt VAULT_SYNC_AFTER_WRITE=0
     calls, stub = _capture_api()
     orig = _patch(_api=stub)
     try:
@@ -422,6 +423,57 @@ def test_api_raises_when_still_failing():
         assert raised
     finally:
         _restore(orig)
+
+
+# ── HTTP-Ebene: Routing, Auth, Body-Modelle ─────────────────────────────────
+# Direktaufrufe oben umgehen FastAPI. Erst die Requests pruefen die Signaturen
+# (Typen, Depends) — die abgeschnittenen Typnamen aus #25 fielen so nicht auf.
+from fastapi.testclient import TestClient
+
+_client = TestClient(main.app)  # ohne `with`: lifespan (bw serve) laeuft nicht
+_AUTH = {"Authorization": "Bearer svc-token"}
+
+
+def test_http_requires_token():
+    orig = _patch(VAULT_API_TOKEN="svc-token", VAULT_VERIFY_URL="")
+    try:
+        assert _client.get("/whoami").status_code in (401, 403)  # kein Header
+        assert _client.get("/whoami", headers={"Authorization": "Bearer falsch"}).status_code == 401
+        assert _client.get("/whoami", headers=_AUTH).json() == {"user": "service"}
+    finally:
+        _restore(orig)
+
+
+def test_http_person_token_via_verifier():
+    orig = _patch(VAULT_API_TOKEN="", VAULT_VERIFY_URL="http://ai-rem/verify",
+                  _verify_via_ai_rem=lambda t: "anna" if t == "geraet" else "")
+    try:
+        assert _client.get("/whoami", headers={"Authorization": "Bearer geraet"}).json() == {"user": "anna"}
+        assert _client.get("/whoami", headers={"Authorization": "Bearer fremd"}).status_code == 401
+    finally:
+        _restore(orig)
+
+
+def test_http_routes_with_auth():
+    os.environ["VAULT_SYNC_AFTER_WRITE"] = "0"
+    calls, stub = _capture_api()
+    item = {"id": "i1", "type": 1, "name": "n", "login": {"username": "u", "password": "pw"}}
+    orig = _patch(VAULT_API_TOKEN="svc-token", _api=stub, _get_object=lambda n: item)
+    try:
+        assert _client.get("/secret/n", headers=_AUTH).json() == {"password": "pw"}
+        assert _client.get("/item/n", headers=_AUTH).status_code == 200
+        r = _client.post("/items", headers=_AUTH, json={"name": "n", "username": "u", "password": "pw"})
+        assert r.status_code == 201, r.text
+        assert calls[-1][:2] == ("POST", "/object/item")
+        r = _client.put("/items/n", headers=_AUTH, json={"password": "neu"})
+        assert r.status_code == 200, r.text
+        # Body-Modell wird validiert: Pflichtfeld fehlt -> 422, nicht 500
+        assert _client.post("/items", headers=_AUTH, json={"name": "n"}).status_code == 422
+        assert _client.post("/ssh-keys", headers=_AUTH, json={"name": "k"}).status_code == 422
+        assert _client.delete("/items/n", headers=_AUTH).status_code in (200, 204)
+    finally:
+        _restore(orig)
+        _reload_clean_env()
 
 
 if __name__ == "__main__":
