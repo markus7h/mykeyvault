@@ -28,7 +28,7 @@ Dazu zwei eigene Komponenten, damit Automatisierung (Scripts, Claude/MCP) Secret
 |---|---|
 | Container | `mykeyvault` |
 | Image | `vaultwarden/server:1.37.5`, im Compose zusätzlich auf den Image-Digest gepinnt |
-| Port (Host → Container) | `8222 → 80`, gebunden an `fd00:23:9:68::15` (die ULA, von der `mykeyvault.lan` auflöst) und `192.168.2.15` |
+| Port (Host → Container) | `8222 → 80`, gebunden an `192.168.2.15` (nicht `0.0.0.0`) |
 | Docker-Network | `mykeyvault-net` |
 | Restart-Policy | `unless-stopped` |
 | Compose-Deployment | `$REMOTE_COMPOSE_DIR` (Default `/var/local/mydocker/compose-files/mykeyvault/`) |
@@ -38,7 +38,7 @@ Dazu zwei eigene Komponenten, damit Automatisierung (Scripts, Claude/MCP) Secret
 | Signups | deaktiviert (`SIGNUPS_ALLOWED=false`) |
 | Admin-Panel | `https://mykeyvault.lan/admin` |
 | vault-api Container | `vault-api` |
-| vault-api Port | `8223 → 8000` (`http://<your-server>:8223`), gleiche Bind-Adressen wie oben |
+| vault-api Port | `8223 → 8000` (`http://<your-server>:8223`), gleiche Bind-Adresse wie oben |
 | IPv6 | `mykeyvault-net` führt `fd00:24:9:68:26::/80` (`gateway_mode_ipv6=routed`); feste Adressen `::8222` (vaultwarden), `::8223` (vault-api), `::3458` (MCP). Alle drei binden dual-stack, die published IPv4-Ports funktionieren also weiter |
 
 ## Architektur
@@ -90,7 +90,7 @@ Das Script:
 - `VAULTWARDEN_ADMIN_TOKEN` in der `.env` als Argon2id-PHC hinterlegen, nicht als Klartext: `docker exec -it mykeyvault /vaultwarden hash --preset owasp`. Der PHC-String enthält `$` — in der `.env` als `$$` escapen, sonst frisst die Compose-Interpolation die Zeichen.
 - Re-Deploy nach Code-Änderung an `vault-api`/Compose: einfach erneut `bash setup.sh` (idempotent; vorhandene `.env` bleibt unangetastet).
 - **Upstream-Version ist gepinnt** (`vaultwarden/server:1.37.5@sha256:…`): `:latest` hatte am 2026-12-08 schon auf einen neueren Build gezeigt, während auf dem Host 1.37.5 (Build 2026-11-01) lief. Upgrade = Tag und Digest in `docker-compose.yml` ändern, `docker compose pull`, danach `docker ps` und `/health` ansehen. Kein `compose up` hebt damit ungefragt die Tresor-Version.
-- **Ports sind gebunden** (nicht `0.0.0.0`): die sechs `ports:`-Zeilen hängen an der ULA `fd00:23:9:68::15` und an `192.168.2.15`. Caddy ist davon unberührt, der proxyt die festen Container-Adressen im `mykeyvault-net`; wer den Direktzugriff auf 8222/8223/3458 von einer anderen Host-Adresse braucht, trägt sie dort ein.
+- **Ports sind gebunden** (nicht `0.0.0.0`): die drei `ports:`-Zeilen hängen an `192.168.2.15`. Wer den Direktzugriff auf 8222/8223/3458 von einer anderen Host-Adresse braucht, trägt sie dort ein. published Ports gibt es hier **nur auf IPv4** (kein ip6tables-NAT, der docker-proxy bindet IPv4) — `mykeyvault.lan` hat zwar A- und AAAA-Record, die Ports zieht aber die A-Adresse. Caddy ist von der Bindung unberührt, der proxyt die festen Container-Adressen im `mykeyvault-net`.
 
 ## Caddy-Reverse-Proxy
 
