@@ -27,8 +27,8 @@ Dazu zwei eigene Komponenten, damit Automatisierung (Scripts, Claude/MCP) Secret
 | Eigenschaft | Wert |
 |---|---|
 | Container | `mykeyvault` |
-| Image | `vaultwarden/server:latest` |
-| Port (Host → Container) | `8222 → 80` |
+| Image | `vaultwarden/server:1.37.5`, im Compose zusätzlich auf den Image-Digest gepinnt |
+| Port (Host → Container) | `8222 → 80`, gebunden an `fd00:23:9:68::15` (die ULA, von der `mykeyvault.lan` auflöst) und `192.168.2.15` |
 | Docker-Network | `mykeyvault-net` |
 | Restart-Policy | `unless-stopped` |
 | Compose-Deployment | `$REMOTE_COMPOSE_DIR` (Default `/var/local/mydocker/compose-files/mykeyvault/`) |
@@ -38,7 +38,7 @@ Dazu zwei eigene Komponenten, damit Automatisierung (Scripts, Claude/MCP) Secret
 | Signups | deaktiviert (`SIGNUPS_ALLOWED=false`) |
 | Admin-Panel | `https://mykeyvault.lan/admin` |
 | vault-api Container | `vault-api` |
-| vault-api Port | `8223 → 8000` (`http://<your-server>:8223`) |
+| vault-api Port | `8223 → 8000` (`http://<your-server>:8223`), gleiche Bind-Adressen wie oben |
 | IPv6 | `mykeyvault-net` führt `fd00:24:9:68:26::/80` (`gateway_mode_ipv6=routed`); feste Adressen `::8222` (vaultwarden), `::8223` (vault-api), `::3458` (MCP). Alle drei binden dual-stack, die published IPv4-Ports funktionieren also weiter |
 
 ## Architektur
@@ -89,10 +89,12 @@ Das Script:
 - `~/.claude.json` hält den Token im Klartext: `chmod 600` (Default ist vielerorts `0664` = weltlesbar).
 - `VAULTWARDEN_ADMIN_TOKEN` in der `.env` als Argon2id-PHC hinterlegen, nicht als Klartext: `docker exec -it mykeyvault /vaultwarden hash --preset owasp`. Der PHC-String enthält `$` — in der `.env` als `$$` escapen, sonst frisst die Compose-Interpolation die Zeichen.
 - Re-Deploy nach Code-Änderung an `vault-api`/Compose: einfach erneut `bash setup.sh` (idempotent; vorhandene `.env` bleibt unangetastet).
+- **Upstream-Version ist gepinnt** (`vaultwarden/server:1.37.5@sha256:…`): `:latest` hatte am 2026-12-08 schon auf einen neueren Build gezeigt, während auf dem Host 1.37.5 (Build 2026-11-01) lief. Upgrade = Tag und Digest in `docker-compose.yml` ändern, `docker compose pull`, danach `docker ps` und `/health` ansehen. Kein `compose up` hebt damit ungefragt die Tresor-Version.
+- **Ports sind gebunden** (nicht `0.0.0.0`): die sechs `ports:`-Zeilen hängen an der ULA `fd00:23:9:68::15` und an `192.168.2.15`. Caddy ist davon unberührt, der proxyt die festen Container-Adressen im `mykeyvault-net`; wer den Direktzugriff auf 8222/8223/3458 von einer anderen Host-Adresse braucht, trägt sie dort ein.
 
 ## Caddy-Reverse-Proxy
 
-Beispiel-`Caddyfile` (nicht Teil dieses Repos):
+Beispiel-`Caddyfile` (nicht Teil dieses Repos). Das `reverse_proxy`-Ziel muss eine der gebundenen Adressen aus dem Compose sein (hier die IPv4-LAN-Adresse); die laufende Installation proxyt die festen Container-Adressen im `mykeyvault-net` an:
 
 ```
 mykeyvault.lan {
@@ -193,11 +195,14 @@ Env (http): `MCP_TRANSPORT=http`, `PORT` (Default `3458`), `HOST`, `VAULT_API_UR
 ## Secrets
 
 - `VAULT_API_TOKEN` und die `BW_*`-Credentials leben ausschließlich in der `.env` im Compose-Verzeichnis (`chmod 600`, nicht im Repo). Fehlt `VAULT_VERIFY_URL` in einer bestehenden `.env`, ergänzt `setup.sh` den ai-rem-Standardwert.
+- **Master-Passwort bleibt in der `.env`** (bewusst entschieden, mykeyvault#23 Frage 1): `vault-api` öffnet den Tresor mit `bw login` (api-Key + Master-Passwort). Jede Alternative (manuelles `bw unlock` beim Start, eigene Secret-Datei 0400, verschlüsselt ablegen) kostet einen Handgriff pro Start und verschiebt das Secret nur. Die Grenze ist die `0600`-`.env` auf einem Host, den nur der Betreiber liest.
 - **Access-Log:** jeder Lese-, Schreib- und Löschzugriff geht als `access user=… <aktion> item=…` aufs Log — **niemals** ein Secret-Wert. `VAULT_LOG_LEVEL` (Default `INFO`) regelt den Logger; ohne eigenen Handler wäre er bei WARNING stumm.
 - `VAULTWARDEN_ADMIN_TOKEN` (Admin-Panel) wird separat gesetzt; bei Rotation manuell ersetzen und `docker compose up -d` neu fahren.
 - Anwendungs-Secrets (API-Tokens, SSH-Keys, PINs) liegen *im* Vault, nicht in `.env`.
 
 ## Backup
+
+> **Stand 2026-12-08:** auf mystorage **nicht** eingerichtet, bewusst (Betreiberentscheidung, mykeyvault#23 Frage 4). Fehlende `rsa_key.pem` heißt: alle gespeicherten Secrets sind auch mit Master-Passwort nicht mehr zu entschlüsseln, der Rekonstruktionsweg ist dann "Tresor neu anlegen und Secrets neu ausstellen". Wer es einrichten will: das Rezept unten, idealerweise auf einen zweiten Rechner.
 
 Datenbestand: `$REMOTE_DATA_DIR/data` (Bind-Mount, kein Docker-Volume).
 
@@ -249,7 +254,7 @@ mykeyvault **orchestriert** zwei separate Upstream-Komponenten, ohne deren Quell
 
 | Komponente | Rolle | Lizenz | Einbindung |
 |---|---|---|---|
-| [Vaultwarden](https://github.com/dani-garcia/vaultwarden) | Vault-Server | AGPL-3.0 | unverändertes Docker-Image (`vaultwarden/server:latest`), eigener Container, Kommunikation über HTTP |
+| [Vaultwarden](https://github.com/dani-garcia/vaultwarden) | Vault-Server | AGPL-3.0 | unverändertes Docker-Image (`vaultwarden/server`, Version und Digest gepinnt), eigener Container, Kommunikation über HTTP |
 | [Bitwarden CLI](https://github.com/bitwarden/clients) (`@bitwarden/cli`) | Vault-Client | GPL-3.0 | per `npm install` ins vault-api-Image, Aufruf als Subprozess (`bw …`) |
 
 Da beide als **eigenständige Programme** (eigener Prozess/Container, Aufruf über Netzwerk bzw. fork/exec) genutzt und nicht modifiziert oder als Quellcode weiterverteilt werden, propagiert deren Copyleft (AGPL/GPL) nicht auf den MIT-lizenzierten Code dieses Repos. Wer ein **kombiniertes** Image baut und weiterverteilt, übernimmt für die enthaltenen AGPL/GPL-Komponenten die jeweiligen Pflichten (Quelltext-Angebot; AGPL §13 für *modifizierte* Vaultwarden-Instanzen).
