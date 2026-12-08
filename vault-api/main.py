@@ -306,7 +306,7 @@ def list_items(user: str = Depends(verify_token)):
 
 
 @app.get("/secret/{item_name}")
-def get_secret(item_name: st, user: str = Depends(verify_token)):
+def get_secret(item_name: str, user: str = Depends(verify_token)):
     _access(user, "read", item_name)
     try:
         # SSH-Keys (type 5) haben kein password-Feld; der private Key liegt in
@@ -322,7 +322,7 @@ def get_secret(item_name: st, user: str = Depends(verify_token)):
 
 
 @app.get("/ssh-key/{item_name}")
-def get_ssh_key(item_name: st, user: str = Depends(verify_token)):
+def get_ssh_key(item_name: str, user: str = Depends(verify_token)):
     _access(user, "read-key", item_name)
     try:
         item = _get_object(item_name)
@@ -337,7 +337,7 @@ def get_ssh_key(item_name: st, user: str = Depends(verify_token)):
 
 
 @app.get("/item/{item_name}")
-def get_item(item_name: st, user: str = Depends(verify_token)):
+def get_item(item_name: str, user: str = Depends(verify_token)):
     _access(user, "meta", item_name)
     try:
         item = _get_object(item_name)
@@ -358,7 +358,7 @@ class CreateItem(BaseModel):
 
 
 @app.post("/items", status_code=201)
-def create_item(body: CreateIte, user: str = Depends(verify_token)):
+def create_item(body: CreateItem, user: str = Depends(verify_token)):
     _access(user, "create", body.name)
     try:
         payload = {
@@ -388,7 +388,7 @@ class CreateSshKey(BaseModel):
 
 
 @app.post("/ssh-keys", status_code=201)
-def create_ssh_key(body: CreateSshKe, user: str = Depends(verify_token)):
+def create_ssh_key(body: CreateSshKey, user: str = Depends(verify_token)):
     _access(user, "create-key", body.name)
     try:
         payload = {
@@ -416,7 +416,7 @@ class UpdateItem(BaseModel):
 
 
 @app.put("/items/{item_name}")
-def update_item(item_name: str, body: UpdateIte, user: str = Depends(verify_token)):
+def update_item(item_name: str, body: UpdateItem, user: str = Depends(verify_token)):
     _access(user, "update", item_name)
     try:
         item = _get_object(item_name)
@@ -434,7 +434,7 @@ def update_item(item_name: str, body: UpdateIte, user: str = Depends(verify_toke
 
 
 @app.delete("/items/{item_name}")
-def delete_item(item_name: st, user: str = Depends(verify_token)):
+def delete_item(item_name: str, user: str = Depends(verify_token)):
     _access(user, "delete", item_name)
     try:
         item = _get_object(item_name)
