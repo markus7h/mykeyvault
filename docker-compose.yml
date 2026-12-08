@@ -8,11 +8,13 @@ services:
     container_name: mykeyvault
     restart: unless-stopped
     ports:
-      # Bind-Adressen statt 0.0.0.0: die ULA, von der mykeyvault.lan aufloest, und die
-      # IPv4-LAN-Adresse des Hosts. Caddy bleibt aussen vor, der proxyt die festen
-      # Container-Adressen im mykeyvault-net an. Andere Deployments: beide Adressen
-      # anpassen (oder auf 127.0.0.1 stellen, wenn nur der Reverse-Proxy zugreift).
-      - "[fd00:23:9:68::15]:8222:80"
+      # Bind-Adresse statt 0.0.0.0: nur die IPv4-LAN-Adresse des Hosts. published
+      # Ports veroeffentlicht Docker hier nicht auf IPv6 (kein ip6tables-NAT, der
+      # docker-proxy bindet IPv4), eine ULA-Zeile waere also eine falsche Ansage -
+      # sie laeuft durch, bedient aber nichts. mykeyvault.lan hat A- und AAAA-Record,
+      # die Ports zieht die A-Adresse. Caddy bleibt aussen vor, der proxyt die festen
+      # Container-Adressen im mykeyvault-net an. Andere Deployments: Adresse anpassen,
+      # oder 127.0.0.1, wenn ausschliesslich der Reverse-Proxy zugreift.
       - "192.168.2.15:8222:80"
     volumes:
       - /var/local/mydocker/mykeyvault/data:/data
@@ -42,8 +44,7 @@ services:
     container_name: vault-api
     restart: unless-stopped
     ports:
-      # Adressen wie beim mykeyvault-Container, Begruendung dort.
-      - "[fd00:23:9:68::15]:8223:8000"
+      # Adresse wie beim mykeyvault-Container, Begruendung dort.
       - "192.168.2.15:8223:8000"
     volumes:
       - /var/local/mydocker/compose-files/caddy/caddy-root.crt:/certs/caddy-root.crt:ro
@@ -78,8 +79,7 @@ services:
     container_name: mykeyvault-mcp
     restart: unless-stopped
     ports:
-      # Adressen wie beim mykeyvault-Container, Begruendung dort.
-      - "[fd00:23:9:68::15]:3458:3458"
+      # Adresse wie beim mykeyvault-Container, Begruendung dort.
       - "192.168.2.15:3458:3458"
     environment:
       - MCP_TRANSPORT=http
