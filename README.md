@@ -232,6 +232,8 @@ Für konsistentes SQLite vorher Container stoppen oder mit `sqlite3 .backup` arb
 
 **Release-Ablauf:** `VERSION` in `vault-api/main.py` **und** `mcp/package.json` auf `X.Y.Z` bumpen → committen → annotierten Tag `vX.Y.Z` pushen. Die CI erzwingt `vault-api`-`VERSION == mcp/package.json == Tag` und bricht bei Mismatch ab — kein versehentlicher No-op- oder Drift-Release.
 
+Nach jedem Release löscht die CI alte Docker-Hub-Tags; behalten werden `latest`, die aktuelle Version, bis zu drei ältere Patches derselben Minor-Serie und die höchste Version der vorherigen. Manuell, ohne Build: `gh workflow run docker-publish.yml --ref main`.
+
 ## Verwandte Projekte
 
 - [ai-rem](https://github.com/markus7h/ai-rem) — Langzeit-Gedächtnis als Knowledge-Graph-MCP. Hält Kontext/Preferences, **aber keine Secrets** — die liegen hier in mykeyvault.
